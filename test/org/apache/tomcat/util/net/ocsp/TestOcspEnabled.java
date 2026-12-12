@@ -104,6 +104,11 @@ public class TestOcspEnabled extends OcspBaseTest {
     @Parameter(8)
     public boolean handshakeFailureExpected;
 
+    @Override
+    protected boolean isHandshakeFailureExpected() {
+        return handshakeFailureExpected;
+    }
+
     @Test
     public void test() throws Exception {
         Assume.assumeNotNull(ocspResponder);

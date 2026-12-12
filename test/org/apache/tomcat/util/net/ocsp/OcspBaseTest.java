@@ -36,6 +36,7 @@ import org.junit.runners.Parameterized.Parameters;
 import org.apache.catalina.Context;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.tomcat.jni.Library;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.TesterSupport;
@@ -97,6 +98,49 @@ public class OcspBaseTest extends TomcatBaseTest {
         super.setUp();
         Tomcat tomcat = getTomcatInstance();
         TesterSupport.configureSSLImplementation(tomcat, sslImplementationName, useOpenSSL);
+    }
+
+
+    /*
+     * The test certificates list two OCSP URLs in their Authority Information Access extension. The OpenSSL FFM
+     * (panama) OpenSSLEngine in this version only parses an extension holding a single OCSP URL (multiple URL support
+     * was added upstream in 23b9f256) so, with OpenSSL trust, it logs a parse error and never queries the OCSP
+     * responder. Tests that require the handshake to fail because the OCSP check failed therefore cannot pass for that
+     * configuration and are skipped. The OpenSSL FFM implementation is not included in tomcat-embed-core.
+     */
+    protected void assumeOcspFailureDetectable() {
+        Assume.assumeFalse("OpenSSL FFM cannot parse the multiple OCSP URLs in the test certificates",
+                "OpenSSL-FFM".equals(connectorName) && useOpenSSLTrust);
+    }
+
+
+    /*
+     * Tests that expect the handshake to fail should override this method.
+     */
+    protected boolean isHandshakeFailureExpected() {
+        return false;
+    }
+
+
+    /*
+     * The test certificates list two OCSP URLs in their Authority Information Access extension. Tomcat Native prior to
+     * 2.0.14 cannot handle OCSP requests with multiple responder URIs so, with OpenSSL trust, the OCSP check of the
+     * client certificate always fails (even when soft fail is enabled) and handshakes that are expected to succeed fail.
+     * With Tomcat Native 2.0.12 the server drops the connection and the client sees
+     * "java.net.SocketException: Unexpected end of file from server". Those tests are skipped for older Tomcat Native
+     * versions. The Tomcat Native version is only known once Tomcat has been started.
+     */
+    private void assumeTcnativeOcspUrlsSupported(ClientCertificateVerification verifyClientCert, Boolean softFail) {
+        if ("OpenSSL".equals(connectorName) && useOpenSSLTrust &&
+                verifyClientCert == ClientCertificateVerification.ENABLED && !Boolean.FALSE.equals(softFail) &&
+                !isHandshakeFailureExpected()) {
+            int tcnVersion = Library.TCN_MAJOR_VERSION * 1000000 + Library.TCN_MINOR_VERSION * 1000 +
+                    Library.TCN_PATCH_VERSION;
+            Assume.assumeFalse(
+                    "Tomcat Native " + Library.TCN_MAJOR_VERSION + "." + Library.TCN_MINOR_VERSION + "." +
+                            Library.TCN_PATCH_VERSION + " cannot handle the multiple OCSP URLs in the test certificates",
+                    tcnVersion < 2000014);
+        }
     }
 
 
@@ -168,6 +212,8 @@ public class OcspBaseTest extends TomcatBaseTest {
         }
 
         tomcat.start();
+
+        assumeTcnativeOcspUrlsSupported(verifyClientCert, softFail);
 
         int rc = getUrl("https://localhost:" + getPort() + "/simple", new ByteChunk(), false);
 
