@@ -31,19 +31,31 @@ import jakarta.servlet.SessionTrackingMode;
 import org.apache.catalina.Context;
 import org.apache.catalina.connector.Request;
 import org.apache.catalina.session.StandardSession;
+import org.apache.tomcat.util.buf.MessageBytes;
 
 public class TesterRequest extends Request {
 
     private final TesterContext context;
     private final TesterServletContext servletContext;
+    private final String requestUri;
 
 
     public TesterRequest() {
-        this(false);
+        this(false, "/level1/level2/foo.html");
     }
 
 
     public TesterRequest(boolean withSession) {
+        this(withSession, "/level1/level2/foo.html");
+    }
+
+
+    public TesterRequest(String requestUri) {
+        this(false, requestUri);
+    }
+
+
+    public TesterRequest(boolean withSession, String requestUri) {
         super(null, null);
         context = new TesterContext();
         servletContext = new TesterServletContext();
@@ -57,6 +69,7 @@ public class TesterRequest extends Request {
             session.setId("1234", false);
             session.setValid(true);
         }
+        this.requestUri = requestUri;
     }
 
 
@@ -78,7 +91,14 @@ public class TesterRequest extends Request {
 
     @Override
     public String getRequestURI() {
-        return "/level1/level2/foo.html";
+        return requestUri;
+    }
+
+    @Override
+    public MessageBytes getRequestPathMB() {
+        MessageBytes result = MessageBytes.newInstance();
+        result.setString(getRequestURI());
+        return result;
     }
 
     @Override
