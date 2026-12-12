@@ -177,13 +177,6 @@ public class AjpProcessor extends AbstractProcessor {
 
 
     /**
-     * Location of next write of the response message (used with non-blocking writes when the message may not be written
-     * in a single write). A value of -1 indicates that no message has been written to the buffer.
-     */
-    private int responseMsgPos = -1;
-
-
-    /**
      * Body message.
      */
     private final AjpMessage bodyMessage;
@@ -290,12 +283,16 @@ public class AjpProcessor extends AbstractProcessor {
 
     @Override
     protected boolean flushBufferedWrite() throws IOException {
-        if (hasDataToWrite()) {
+        if (socketWrapper.hasDataToWrite()) {
             socketWrapper.flush(false);
-            if (hasDataToWrite()) {
-                // There is data to write but go via Response to
-                // maintain a consistent view of non-blocking state
-                response.checkRegisterForWrite();
+            if (socketWrapper.hasDataToWrite()) {
+                /*
+                 * The socketWrapper wasn't fully flushed so re-register the socket for write. Note this does not go via
+                 * the Response since the write registration state at that level should remain unchanged. Once the
+                 * socketWrapper has been emptied then the registration below will trigger a call to
+                 * Adaptor.asyncDispatch() which will enable the Response to respond to this event.
+                 */
+                socketWrapper.registerWriteInterest();
                 return true;
             }
         }
@@ -631,6 +628,8 @@ public class AjpProcessor extends AbstractProcessor {
 
         // Request more data immediately
         if (!waitingForBodyMessage) {
+            // Make sure the non-blocking write buffer is empty before sending the get body chunk message.
+            socketWrapper.flush(true);
             socketWrapper.write(true, getBodyMessageArray, 0, getBodyMessageArray.length);
             socketWrapper.flush(true);
             waitingForBodyMessage = true;
@@ -941,7 +940,6 @@ public class AjpProcessor extends AbstractProcessor {
         }
 
         tmpMB.recycle();
-        responseMsgPos = -1;
 
         int numHeaders = headers.size();
         boolean needAjpMessageHeader = true;
@@ -1001,11 +999,13 @@ public class AjpProcessor extends AbstractProcessor {
         // non-blocking writes.
         // TODO Validate the assertion above
         if (!responseFinished) {
+            // Make sure the non-blocking write buffer is empty before sending the flush message.
+            socketWrapper.flush(true);
             if (protocol.getAjpFlush()) {
                 // Send the flush message
                 socketWrapper.write(true, flushMessageArray, 0, flushMessageArray.length);
+                socketWrapper.flush(true);
             }
-            socketWrapper.flush(true);
         }
     }
 
@@ -1017,6 +1017,9 @@ public class AjpProcessor extends AbstractProcessor {
         }
 
         responseFinished = true;
+
+        // Make sure the non-blocking write buffer is empty before sending the end message.
+        socketWrapper.flush(true);
 
         if (getErrorState().isError()) {
             // Write the end and close message
@@ -1162,7 +1165,7 @@ public class AjpProcessor extends AbstractProcessor {
 
     @Override
     protected final boolean isReadyForWrite() {
-        return responseMsgPos == -1 && socketWrapper.isReadyForWrite();
+        return socketWrapper.isReadyForWrite();
     }
 
 
@@ -1232,11 +1235,6 @@ public class AjpProcessor extends AbstractProcessor {
         }
 
         bytesWritten += off;
-    }
-
-
-    private boolean hasDataToWrite() {
-        return responseMsgPos != -1 || socketWrapper.hasDataToWrite();
     }
 
 
