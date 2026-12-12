@@ -21,6 +21,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.junit.Assert;
@@ -143,6 +144,79 @@ public class TestSSLHostConfig {
         // TLSv1.2 then TLSv1.3 - TLSv1.2 name should be filtered out
         hc.setCipherSuites(c2.getOpenSSLAlias() + ":" + c1.getOpenSSLAlias());
         Assert.assertEquals(c1.getOpenSSLAlias(), hc.getCipherSuites());
+    }
+
+
+    @Test
+    public void testJsseCipherOrder() {
+        SSLHostConfig hc = new SSLHostConfig();
+        Cipher c1 = Cipher.TLS_AES_128_GCM_SHA256;  // TLS 1.3
+        Cipher c2 = Cipher.TLS_RSA_WITH_AES_128_CBC_SHA;  // TLS 1.2
+
+        // Configure both TLS 1.3 and TLS 1.2 ciphers
+        hc.setCipherSuites(c1.getOpenSSLAlias());
+        hc.setCiphers(c2.getOpenSSLAlias());
+
+        // Get the JSSE cipher names
+        List<String> jsseCipherNames = hc.getJsseCipherNames();
+
+        // Verify TLS 1.3 cipher appears before TLS 1.2 cipher
+        Assert.assertTrue(jsseCipherNames.size() >= 2);
+        int indexTls13 = -1;
+        int indexTls12 = -1;
+        for (int i = 0; i < jsseCipherNames.size(); i++) {
+            if (c1.getJsseNames().contains(jsseCipherNames.get(i))) {
+                indexTls13 = i;
+            }
+            if (c2.getJsseNames().contains(jsseCipherNames.get(i))) {
+                indexTls12 = i;
+            }
+        }
+        Assert.assertTrue("TLS 1.3 cipher not found", indexTls13 >= 0);
+        Assert.assertTrue("TLS 1.2 cipher not found", indexTls12 >= 0);
+        Assert.assertTrue("TLS 1.3 cipher should appear before TLS 1.2 cipher", indexTls13 < indexTls12);
+    }
+
+
+    @Test
+    public void testJsseCipherOrderPreserved() {
+        SSLHostConfig hc = new SSLHostConfig();
+
+        // Preference order as configured - deliberately not the declaration order of the Cipher enum
+        Cipher[] tls13Ciphers = new Cipher[] { Cipher.TLS_CHACHA20_POLY1305_SHA256, Cipher.TLS_AES_256_GCM_SHA384,
+                Cipher.TLS_AES_128_GCM_SHA256 };
+        Cipher[] tls12Ciphers = new Cipher[] { Cipher.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                Cipher.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, Cipher.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                Cipher.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, Cipher.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
+                Cipher.TLS_RSA_WITH_AES_256_CBC_SHA, Cipher.TLS_RSA_WITH_AES_128_CBC_SHA };
+
+        StringBuilder cipherSuites = new StringBuilder();
+        for (Cipher c : tls13Ciphers) {
+            if (!cipherSuites.isEmpty()) {
+                cipherSuites.append(':');
+            }
+            cipherSuites.append(c.getOpenSSLAlias());
+        }
+        StringBuilder ciphers = new StringBuilder();
+        for (Cipher c : tls12Ciphers) {
+            if (!ciphers.isEmpty()) {
+                ciphers.append(':');
+            }
+            ciphers.append(c.getOpenSSLAlias());
+        }
+        hc.setCipherSuites(cipherSuites.toString());
+        hc.setCiphers(ciphers.toString());
+
+        // TLS 1.3 cipher suites first, then the TLS 1.2 ciphers, each in the configured order
+        List<String> expected = new ArrayList<>();
+        for (Cipher c : tls13Ciphers) {
+            expected.addAll(c.getJsseNames());
+        }
+        for (Cipher c : tls12Ciphers) {
+            expected.addAll(c.getJsseNames());
+        }
+
+        Assert.assertEquals(expected, hc.getJsseCipherNames());
     }
 
 
