@@ -402,6 +402,32 @@ public class TestSsl extends TomcatBaseTest {
         client.reset();
         tomcat.getConnector().setProperty("defaultSSLHostConfigName", "_default_");
 
+        // Send SNI that maps to the default config and an upper case host that
+        // maps to a different config. Use a fresh client so the session (and
+        // its SNI) from the previous requests is not reused.
+        ClientSSLSocketFactory freshSSLSocketFactory = TesterSupport.configureClientSsl();
+        sslSocket = (SSLSocket) freshSSLSocketFactory.createSocket("localhost", getPort());
+        List<SNIServerName> otherServerNames = new ArrayList<>(1);
+        otherServerNames.add(new SNIHostName("something"));
+        params = sslSocket.getSSLParameters();
+        params.setServerNames(otherServerNames);
+        sslSocket.setSSLParameters(params);
+
+        // @formatter:off
+        client.setRequest(new String[] {
+                "GET /examples/servlets/servlet/HelloWorldExample HTTP/1.1" + CRLF +
+                    "Host: FOOBAR" + CRLF +
+                    "Connection: Close" + CRLF +
+                    CRLF
+                });
+        // @formatter:on
+        client.connect(sslSocket);
+        client.processRequest(true);
+
+        Assert.assertEquals(HttpServletResponse.SC_BAD_REQUEST, client.getStatusCode());
+        client.disconnect();
+        client.reset();
+
         tomcat.getConnector().setProperty("strictSni", "false");
 
         // SNI is not verified
