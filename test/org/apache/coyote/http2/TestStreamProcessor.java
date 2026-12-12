@@ -24,6 +24,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import jakarta.servlet.AsyncContext;
 import jakarta.servlet.ServletException;
@@ -37,8 +41,11 @@ import org.junit.Test;
 import org.apache.catalina.Context;
 import org.apache.catalina.Wrapper;
 import org.apache.catalina.connector.Connector;
+import org.apache.catalina.connector.Request;
+import org.apache.catalina.connector.Response;
 import org.apache.catalina.connector.ResponseFacade;
 import org.apache.catalina.startup.Tomcat;
+import org.apache.catalina.valves.ValveBase;
 import org.apache.tomcat.util.compat.JrePlatform;
 import org.apache.tomcat.util.http.FastHttpDateFormat;
 import org.apache.tomcat.util.http.Method;
@@ -438,6 +445,171 @@ public class TestStreamProcessor extends Http2TestBase {
     }
 
 
+    /*
+     * An error on the container thread after startAsync() but before Servlet.service() exits places the async state
+     * machine in the MUST_ERROR state. If that state is not treated as an async error, the async request is not
+     * completed and an IllegalStateException is triggered when Servlet.service() exits. That fails the connection and
+     * returns the request and response for the stream to the pool without the associated Servlet request and response
+     * having been recycled, exposing the data from that request to the next stream that re-uses them.
+     */
+    @Test
+    public void testAsyncErrorBeforeServiceExitClearedOnRecycle() throws Exception {
+        enableHttp2();
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctxt = getProgrammaticRootContext();
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMappingDecoded("/simple", "simple");
+        Wrapper w = Tomcat.addServlet(ctxt, "asyncError", new AsyncErrorBeforeServiceExit());
+        w.setAsyncSupported(true);
+        ctxt.addServletMappingDecoded("/asyncError", "asyncError");
+        Tomcat.addServlet(ctxt, "attribute", new RequestAttributeServlet());
+        ctxt.addServletMappingDecoded("/attribute", "attribute");
+
+        tomcat.start();
+
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        buildGetRequest(frameHeader, headersPayload, null, 3, "/asyncError");
+        writeFrame(frameHeader, headersPayload);
+
+        while (!output.getTrace().contains("3-EndOfStream") && !output.getTrace().contains("0-Goaway")) {
+            parser.readFrame();
+        }
+        // The container must complete the async request with an error response without failing the connection
+        String trace = output.getTrace();
+        Assert.assertFalse(trace, trace.contains("0-Goaway"));
+        Assert.assertTrue(trace, trace.contains("3-Header-[:status]-[500]"));
+        output.clearTrace();
+
+        // Requests for streams 1 and 3 need to be returned to the pool before the request for stream 5 is received
+        waitForRecycledRequests(2);
+
+        // The request for stream 5 re-uses the request from stream 3 and must not see any data from stream 3
+        output.setTraceBody(true);
+        headersPayload.clear();
+        buildGetRequest(frameHeader, headersPayload, null, 5, "/attribute");
+        writeFrame(frameHeader, headersPayload);
+
+        while (!output.getTrace().contains("5-EndOfStream") && !output.getTrace().contains("0-Goaway")) {
+            parser.readFrame();
+        }
+        trace = output.getTrace();
+        Assert.assertTrue(trace, trace.contains("5-Header-[:status]-[200]"));
+        Assert.assertTrue(trace, trace.contains("5-Body-null\n"));
+        Assert.assertFalse(trace, trace.contains(AsyncErrorBeforeServiceExit.ATTRIBUTE_VALUE));
+    }
+
+
+    /*
+     * The request and response for a stream that ends with an asynchronous timeout must not be returned to the pool
+     * for re-use. A non-container thread may still be using them (e.g. blocked in a write when the timeout fired) and
+     * re-using them could result in that data being written to a different stream.
+     */
+    @Test
+    public void testAsyncTimeoutRequestNotReused() throws Exception {
+        doTestAsyncRequestNotReused(false);
+    }
+
+
+    /*
+     * The request and response for a stream that ends with an error that prevents further I/O (here the client resets
+     * the stream while the application owns the request and response) must not be returned to the pool for re-use.
+     */
+    @Test
+    public void testAsyncErrorRequestNotReused() throws Exception {
+        doTestAsyncRequestNotReused(true);
+    }
+
+
+    private void doTestAsyncRequestNotReused(boolean clientReset) throws Exception {
+        enableHttp2();
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctxt = getProgrammaticRootContext();
+        CoyoteRequestTrackingValve valve = new CoyoteRequestTrackingValve();
+        ctxt.getPipeline().addValve(valve);
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMappingDecoded("/simple", "simple");
+        ctxt.addServletMappingDecoded("/next", "simple");
+        // No asynchronous timeout when the client resets the stream
+        AsyncNoComplete asyncNoComplete = new AsyncNoComplete(clientReset ? 0 : 1000);
+        Wrapper w = Tomcat.addServlet(ctxt, "asyncNoComplete", asyncNoComplete);
+        w.setAsyncSupported(true);
+        ctxt.addServletMappingDecoded("/asyncNoComplete", "asyncNoComplete");
+
+        tomcat.start();
+
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        buildGetRequest(frameHeader, headersPayload, null, 3, "/asyncNoComplete");
+        writeFrame(frameHeader, headersPayload);
+
+        Assert.assertTrue("Request did not reach the servlet", asyncNoComplete.awaitService());
+
+        if (clientReset) {
+            // The client resets the stream while the application owns the request and response
+            sendRst(3, Http2Error.CANCEL.getCode());
+        } else {
+            // The asynchronous timeout fires while the application owns the request and response
+            while (!output.getTrace().contains("3-EndOfStream") && !output.getTrace().contains("3-RST-") &&
+                    !output.getTrace().contains("0-Goaway")) {
+                parser.readFrame();
+            }
+            Assert.assertFalse(output.getTrace(), output.getTrace().contains("0-Goaway"));
+        }
+        output.clearTrace();
+
+        // Requests for streams 1 and 3 need to have been recycled before the request for stream 5 is received
+        waitForRecycledRequests(2);
+
+        headersPayload.clear();
+        buildGetRequest(frameHeader, headersPayload, null, 5, "/next");
+        writeFrame(frameHeader, headersPayload);
+
+        while (!output.getTrace().contains("5-EndOfStream") && !output.getTrace().contains("0-Goaway")) {
+            parser.readFrame();
+        }
+        String trace = output.getTrace();
+        Assert.assertTrue(trace, trace.contains("5-Header-[:status]-[200]"));
+
+        org.apache.coyote.Request stream3Request = valve.getCoyoteRequest("/asyncNoComplete");
+        org.apache.coyote.Request stream5Request = valve.getCoyoteRequest("/next");
+        Assert.assertNotNull(stream3Request);
+        Assert.assertNotNull(stream5Request);
+        // The request (and response) used for stream 3 must not have been re-used for stream 5
+        Assert.assertNotSame(stream3Request, stream5Request);
+    }
+
+
+    private void waitForRecycledRequests(int count) throws InterruptedException {
+        /*
+         * The request statistics are updated by StreamProcessor.recycle() immediately before the request is returned to
+         * the pool by Stream.recycle().
+         */
+        int wait = 0;
+        while (http2Protocol.getGlobal().getRequestCount() < count && wait < 100) {
+            Thread.sleep(100);
+            wait++;
+        }
+        Assert.assertTrue(http2Protocol.getGlobal().getRequestCount() >= count);
+        // Allow time for Stream.recycle() to complete
+        Thread.sleep(100);
+    }
+
+
     private static final class AsyncComplete extends HttpServlet {
 
         private static final long serialVersionUID = 1L;
@@ -492,6 +664,91 @@ public class TestStreamProcessor extends Http2TestBase {
                     }
                 }
             });
+        }
+    }
+
+
+    private static final class AsyncErrorBeforeServiceExit extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        static final String ATTRIBUTE_NAME = "org.apache.coyote.http2.TestStreamProcessor.attribute";
+        static final String ATTRIBUTE_VALUE = "AsyncErrorBeforeServiceExit-private-data";
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+
+            request.setAttribute(ATTRIBUTE_NAME, ATTRIBUTE_VALUE);
+            request.startAsync(request, response);
+            // Error before service() exits. No AsyncListener calls complete() or dispatch().
+            throw new ServletException();
+        }
+    }
+
+
+    private static final class RequestAttributeServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+
+            response.setContentType("text/plain");
+            response.setCharacterEncoding("UTF-8");
+            response.getWriter().print(request.getAttribute(AsyncErrorBeforeServiceExit.ATTRIBUTE_NAME));
+        }
+    }
+
+
+    private static final class AsyncNoComplete extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final long asyncTimeout;
+        private final transient CountDownLatch inService = new CountDownLatch(1);
+
+        AsyncNoComplete(long asyncTimeout) {
+            this.asyncTimeout = asyncTimeout;
+        }
+
+        boolean awaitService() throws InterruptedException {
+            return inService.await(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+
+            AsyncContext asyncContext = request.startAsync(request, response);
+            asyncContext.setTimeout(asyncTimeout);
+            // The application never calls complete() or dispatch()
+            inService.countDown();
+        }
+    }
+
+
+    /*
+     * Records the Coyote request used to process each request URI so tests can check whether the Coyote request (and
+     * response) for one stream was returned to the pool and re-used for a later stream.
+     */
+    private static final class CoyoteRequestTrackingValve extends ValveBase {
+
+        private final Map<String,org.apache.coyote.Request> coyoteRequests = new ConcurrentHashMap<>();
+
+        CoyoteRequestTrackingValve() {
+            super(true);
+        }
+
+        org.apache.coyote.Request getCoyoteRequest(String uri) {
+            return coyoteRequests.get(uri);
+        }
+
+        @Override
+        public void invoke(Request request, Response response) throws IOException, ServletException {
+            coyoteRequests.put(request.getRequestURI(), request.getCoyoteRequest());
+            getNext().invoke(request, response);
         }
     }
 
