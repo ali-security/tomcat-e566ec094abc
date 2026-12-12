@@ -19,7 +19,9 @@ package org.apache.coyote.http2;
 import java.io.CharArrayWriter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import jakarta.servlet.ServletException;
@@ -35,6 +37,7 @@ import org.apache.catalina.LifecycleException;
 import org.apache.catalina.Wrapper;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.valves.AbstractAccessLogValve;
+import org.apache.tomcat.util.http.Method;
 
 public class TestHttp2AccessLogs extends Http2TestBase {
 
@@ -53,6 +56,21 @@ public class TestHttp2AccessLogs extends Http2TestBase {
         TesterAccessLogValve valve = new TesterAccessLogValve(writer);
         valve.setPattern("%{header-key}o %{trailer-key}o");
         tomcat.getHost().getPipeline().addValve(valve);
+        tomcat.start();
+    }
+
+
+    private void configureAndStartWebApplicationWithEngineAccessLog(CharArrayWriter writer, String pattern)
+            throws LifecycleException {
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctxt = getProgrammaticRootContext();
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMappingDecoded("/simple", "simple");
+        TesterAccessLogValve valve = new TesterAccessLogValve(writer);
+        valve.setPattern(pattern);
+        // Requests that are rejected before they are mapped to a Host are logged by the Engine
+        tomcat.getEngine().getPipeline().addValve(valve);
         tomcat.start();
     }
 
@@ -123,6 +141,60 @@ public class TestHttp2AccessLogs extends Http2TestBase {
             count++;
         }
         Assert.assertEquals(result,  expected, result);
+    }
+
+
+    /*
+     * An HTTP/2 request target is not validated as it is parsed. A request with an invalid request target is rejected
+     * with a 400 response but the request - including the invalid request target - is still written to the access log.
+     * The request target has to be escaped when it is written to the access log else the log entry may be corrupted or
+     * additional entries forged.
+     */
+    @Test
+    public void testInvalidRequestTargetInAccessLog() throws Exception {
+        CharArrayWriter writer = new CharArrayWriter();
+
+        enableHttp2(false);
+        configureAndStartWebApplicationWithEngineAccessLog(writer, "%r");
+        openClientConnection(false);
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+
+        List<Header> headers = new ArrayList<>(4);
+        headers.add(new Header(":method", Method.GET));
+        headers.add(new Header(":scheme", "http"));
+        // A quote is not a valid request target character so the request will be rejected
+        headers.add(new Header(":path", "/simple?foo=\"bar"));
+        headers.add(new Header(":authority", "localhost:" + getPort()));
+
+        buildGetRequest(frameHeader, headersPayload, null, headers, 3);
+
+        writeFrame(frameHeader, headersPayload);
+
+        parser.readFrame();
+
+        String trace = output.getTrace();
+        Assert.assertTrue(trace, trace.contains("3-Header-[:status]-[400]"));
+
+        // Wait for the access log entry for the rejected request
+        int count = 0;
+        String result = writer.toString();
+        while (count < COUNT_LIMIT && !result.contains("/simple?foo=")) {
+            try {
+                Thread.sleep(SLEEP);
+            } catch (InterruptedException ex) {
+                log.error("Exception during sleep", ex);
+            }
+            result = writer.toString();
+            count++;
+        }
+
+        Assert.assertTrue(result, result.contains("/simple?foo=\\\"bar"));
+        Assert.assertFalse(result, result.contains("/simple?foo=\"bar"));
     }
 
 
